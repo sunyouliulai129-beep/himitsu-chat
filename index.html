@@ -68,7 +68,9 @@
   .bub { background:#fff; border:1px solid var(--line); padding:8px 12px; border-radius:16px; font-size:15px; line-height:1.5; white-space:pre-wrap; word-break:break-word; }
   .row.mine .bub { background:var(--mine); border-color:#f0c76a; }
   .bub.del { color:var(--sub); font-style:italic; background:transparent; }
-  .tm { font-size:10px; color:var(--sub); flex-shrink:0; margin-bottom:2px; }
+  .tm { font-size:10px; color:var(--sub); flex-shrink:0; margin-bottom:2px; display:flex; flex-direction:column; align-items:flex-end; line-height:1.3; }
+  .row:not(.mine) .tm { align-items:flex-start; }
+  .rd { color:var(--main); font-weight:bold; }
   .row.mine .bub { cursor:pointer; }
   #empty { flex:1; display:flex; align-items:center; justify-content:center; color:var(--sub); text-align:center; padding:20px; font-size:14px; }
 
@@ -142,6 +144,7 @@
   try { token = localStorage.getItem('hc_token'); } catch (e) {}
   let me = null, users = [], online = new Set(), convs = new Map(); // conv -> {unread,last}
   let current = null; // {conv, to}
+  let reads = new Map(); // userId -> lastId（今開いているトーク）
   let msgs = []; let hasMore = false; let es = null; let mode = 'login';
 
   const userById = (id) => users.find((u) => u.id === id);
@@ -212,6 +215,11 @@
       const d = JSON.parse(e.data);
       const m = msgs.find((x) => x.id === d.id); if (m) { m.deleted = true; m.text = ''; renderMsgs(false); }
       const c = convs.get(d.conv); if (c && c.last && c.last.id === d.id) { c.last.deleted = true; c.last.text = ''; renderList(); }
+    });
+    es.addEventListener('read', (e) => {
+      const r = JSON.parse(e.data);
+      if (!current || current.conv !== r.conv) return;
+      if ((reads.get(r.user) || 0) < r.lastId) { reads.set(r.user, r.lastId); renderMsgs(false); }
     });
     es.addEventListener('presence', (e) => { online = new Set(JSON.parse(e.data).online); renderList(); renderHead(); });
     es.addEventListener('users', (e) => { users = JSON.parse(e.data).users; renderList(); });
@@ -294,7 +302,7 @@
     current = { conv, to: to || (conv === 'group' ? null : otherOf(conv)) };
     $('app').classList.add('chatting');
     renderHead(); renderList();
-    msgs = []; renderMsgs(true);
+    msgs = []; reads = new Map(); renderMsgs(true);
     await loadMsgs();
     if (window.innerWidth > 720) $('text').focus();
   }
@@ -319,6 +327,7 @@
     const j = await api('messages?conv=' + encodeURIComponent(conv) + (before ? '&before=' + before : ''));
     if (!current || current.conv !== conv) return;
     hasMore = j.more;
+    if (j.reads) for (const r of j.reads) if ((reads.get(r.user) || 0) < r.lastId) reads.set(r.user, r.lastId);
     if (older) {
       const box = $('msgs'); const prevH = box.scrollHeight;
       msgs = j.messages.concat(msgs); renderMsgs(false);
@@ -362,7 +371,13 @@
         try { await api('delete', { body: { id: m.id } }); } catch (e) { alert(e.message); }
       };
       wrap.appendChild(bub); row.appendChild(wrap);
-      const tm = document.createElement('div'); tm.className = 'tm'; tm.textContent = fmtTime(m.ts); row.appendChild(tm);
+      const tm = document.createElement('div'); tm.className = 'tm';
+      if (mine && !m.deleted) {
+        let n = 0; for (const [uid, last] of reads) if (uid !== me.id && last >= m.id) n++;
+        if (n > 0) { const rd = document.createElement('span'); rd.className = 'rd'; rd.textContent = current.conv === 'group' ? '既読 ' + n : '既読'; tm.appendChild(rd); }
+      }
+      const t = document.createElement('span'); t.textContent = fmtTime(m.ts); tm.appendChild(t);
+      row.appendChild(tm);
       box.appendChild(row);
       lastFrom = m.from; lastTs = m.ts;
     }

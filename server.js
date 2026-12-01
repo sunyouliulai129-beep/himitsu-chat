@@ -54,6 +54,7 @@ function makeFileStore() {
       }
       return [...out.values()];
     },
+    async getReads(conv) { return d.reads.filter((x) => x.conv === conv).map((x) => ({ user: x.user_id, lastId: x.last_id })); },
     async setRead(userId, conv, lastId) {
       const r = d.reads.find((x) => x.user_id === userId && x.conv === conv);
       if (r) r.last_id = Math.max(r.last_id, lastId); else d.reads.push({ user_id: userId, conv, last_id: lastId });
@@ -107,6 +108,7 @@ function makePgStore(url) {
       );
       return rows.map((r) => ({ conv: r.conv, last: toMsg(r), unread: Number(r.unread) }));
     },
+    async getReads(conv) { return (await q('SELECT user_id, last_id FROM reads WHERE conv=$1', [conv])).map((r) => ({ user: r.user_id, lastId: Number(r.last_id) })); },
     async setRead(userId, conv, lastId) {
       await q(`INSERT INTO reads (user_id,conv,last_id) VALUES ($1,$2,$3)
                ON CONFLICT (user_id,conv) DO UPDATE SET last_id=GREATEST(reads.last_id, EXCLUDED.last_id)`, [userId, conv, lastId]);
@@ -256,7 +258,7 @@ const server = http.createServer(async (req, res) => {
         if (!canSee(conv, me.id)) return json(res, 403, { error: '見られません。' });
         const before = Number(url.searchParams.get('before')) || 0;
         const list = await store.listMessages(conv, before, 50);
-        return json(res, 200, { messages: list.map(pub), more: list.length === 50 });
+        return json(res, 200, { messages: list.map(pub), more: list.length === 50, reads: await store.getReads(conv) });
       }
 
       if (action === 'send' && req.method === 'POST') {
@@ -272,6 +274,7 @@ const server = http.createServer(async (req, res) => {
         const m = await store.addMessage({ conv, from_id: me.id, text, ts: Date.now(), deleted: false });
         await store.setRead(me.id, conv, m.id);
         push(members(conv), 'message', pub(m));
+        push(members(conv), 'read', { conv, user: me.id, lastId: m.id });
         return json(res, 200, { message: pub(m) });
       }
 
@@ -286,7 +289,9 @@ const server = http.createServer(async (req, res) => {
       if (action === 'read' && req.method === 'POST') {
         const conv = String(body.conv || '');
         if (!canSee(conv, me.id)) return json(res, 403, { error: '見られません。' });
-        await store.setRead(me.id, conv, Number(body.lastId) || 0);
+        const lastId = Number(body.lastId) || 0;
+        await store.setRead(me.id, conv, lastId);
+        push(members(conv), 'read', { conv, user: me.id, lastId });
         return json(res, 200, { ok: true });
       }
 
