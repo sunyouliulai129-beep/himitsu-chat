@@ -33,6 +33,34 @@
   #readers .who-row { display:flex; align-items:center; gap:10px; padding:7px 0; font-size:15px; }
   #readers .who-row .av { width:32px; height:32px; font-size:13px; }
   #readers .sec2 { font-size:12px; color:var(--sub); margin:12px 0 2px; }
+  .sysmsg { align-self:center; font-size:12px; color:var(--sub); background:rgba(0,0,0,.05); padding:4px 12px; border-radius:999px; margin:6px 0; text-align:center; max-width:90%; }
+  .stamp { font-size:64px; line-height:1.1; cursor:default; user-select:none; }
+  .row.mine .stamp { cursor:pointer; }
+  #stampBtn { border:0; background:none; font-size:24px; padding:0 2px; cursor:pointer; }
+  #stampPanel { display:grid; grid-template-columns:repeat(8, 1fr); gap:4px; padding:8px 10px; background:var(--panel); border-top:1px solid var(--line); }
+  #stampPanel button { border:0; background:none; font-size:30px; padding:6px 0; border-radius:10px; cursor:pointer; }
+  #stampPanel button:active { background:var(--main-l); }
+  @media (max-width:420px) { #stampPanel { grid-template-columns:repeat(6, 1fr); } }
+  .item.add { color:var(--main); font-weight:bold; font-size:14px; }
+  .item.add .av { background:var(--main-l) !important; color:var(--main); font-size:22px; }
+  #headMenu { margin-left:auto; border:1px solid var(--line); background:#fff; border-radius:10px; padding:6px 10px; font-size:13px; }
+  #sheet { position:fixed; inset:0; background:rgba(0,0,0,.35); z-index:90; display:flex; align-items:flex-end; justify-content:center; }
+  #sheet .box2 { background:var(--panel); width:100%; max-width:420px; max-height:80vh; overflow-y:auto; border-radius:18px 18px 0 0; padding:16px 16px max(16px, env(safe-area-inset-bottom)); }
+  #sheet h3 { margin:0 0 10px; font-size:16px; }
+  #sheet .pick { display:flex; align-items:center; gap:10px; padding:7px 0; font-size:15px; cursor:pointer; }
+  #sheet .pick input { width:20px; height:20px; }
+  #sheet .pick .av { width:32px; height:32px; font-size:13px; }
+  #sheet .btn { margin-top:12px; }
+  #sheet .btn.sub2 { background:#fff; color:var(--ink); border:1px solid var(--line); }
+  #sheet .btn.danger { background:#fff; color:var(--red); border:1px solid #f0c0b8; }
+  #banner { position:fixed; left:50%; top:max(10px, env(safe-area-inset-top)); transform:translate(-50%, -140%); z-index:120; width:min(420px, calc(100% - 20px));
+    background:rgba(255,253,248,.97); border:1px solid var(--line); border-radius:16px; box-shadow:0 8px 28px rgba(0,0,0,.18); padding:10px 12px;
+    display:flex; gap:10px; align-items:center; cursor:pointer; transition:transform .25s ease; }
+  #banner.show { transform:translate(-50%, 0); }
+  #banner .av { width:36px; height:36px; font-size:14px; }
+  #banner .bt { font-size:13px; font-weight:bold; }
+  #banner .bp { font-size:13px; color:var(--sub); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #banner .bm { flex:1; min-width:0; }
   #sending { font-size:12px; color:var(--sub); padding:0 12px 6px; background:var(--panel); }
 
   /* 入口 */
@@ -137,7 +165,7 @@
   <aside id="side">
     <div class="side-head">
       <div><b>🏕️ ひみつきち</b><div class="me" id="meName"></div></div>
-      <button class="link" id="logout">ログアウト</button>
+      <div><button class="link" id="bellBtn" title="通知">🔔</button><button class="link" id="logout">ログアウト</button></div>
     </div>
     <div id="list"></div>
   </aside>
@@ -146,12 +174,15 @@
       <button id="back" aria-label="もどる">‹</button>
       <div id="headAv"></div>
       <div><div class="t" id="headTitle"></div><div class="s" id="headSub"></div></div>
+      <button id="headMenu" class="hidden">メンバー</button>
     </div>
     <div id="msgs"></div>
     <div id="empty" class="hidden">まだメッセージはありません。<br>最初のひとことを送ってみよう！</div>
     <div id="sending" class="hidden">写真を送信中…</div>
+    <div id="stampPanel" class="hidden"></div>
     <form class="composer" id="composer">
       <button type="button" id="picBtn" aria-label="写真を送る">📷</button>
+      <button type="button" id="stampBtn" aria-label="スタンプ">😀</button>
       <input type="file" id="picInput" accept="image/*" class="hidden">
       <textarea id="text" rows="1" placeholder="メッセージを入力" maxlength="1000"></textarea>
       <button id="sendBtn" type="submit">送信</button>
@@ -160,6 +191,8 @@
 </div>
 
 <div id="ptr">↓ 引っぱって更新</div>
+<div id="banner"></div>
+<div id="sheet" class="hidden"><div class="box2" id="sheetBox"></div></div>
 <div id="readers" class="hidden"><div class="sheet" id="readersSheet"></div></div>
 <div id="viewer" class="hidden"><img id="viewerImg" alt=""><button id="viewerClose" aria-label="閉じる">×</button></div>
 <script>
@@ -171,6 +204,11 @@
   let token = null;
   try { token = localStorage.getItem('hc_token'); } catch (e) {}
   let me = null, users = [], online = new Set(), convs = new Map(); // conv -> {unread,last}
+  let groups = [], stamps = [];
+  const isGroupConv = (c) => c === 'group' || String(c).startsWith('g:');
+  const groupOf = (c) => groups.find((g) => g.conv === c);
+  const membersOf = (c) => c === 'group' ? users : (groupOf(c) ? users.filter((u) => groupOf(c).members.includes(u.id)) : []);
+  const convBody = (extra) => Object.assign(current.conv.startsWith('dm:') ? { to: current.to } : { conv: current.conv }, extra);
   let current = null; // {conv, to}
   let reads = new Map(); // userId -> lastId（今開いているトーク）
   let msgs = []; let hasMore = false; let es = null; let mode = 'login';
@@ -229,6 +267,8 @@
     const j = await api('bootstrap');
     me = j.me; users = j.users; online = new Set(j.online);
     convs = new Map(j.convs.map((c) => [c.conv, c]));
+    groups = j.groups || []; stamps = j.stamps || [];
+    renderStamps();
     $('meName').textContent = me.name + ' としてログイン中';
     $('auth').classList.add('hidden'); $('app').classList.remove('hidden');
     renderList();
@@ -252,6 +292,7 @@
     });
     es.addEventListener('presence', (e) => { online = new Set(JSON.parse(e.data).online); renderList(); renderHead(); });
     es.addEventListener('users', (e) => { users = JSON.parse(e.data).users; renderList(); });
+    es.addEventListener('groups', () => resync());
     // 再接続時は取りこぼしを取り直す
     let first = true;
     es.onopen = () => { if (!first) resync(); first = false; };
@@ -260,7 +301,9 @@
     try {
       const j = await api('bootstrap');
       users = j.users; online = new Set(j.online); convs = new Map(j.convs.map((c) => [c.conv, c]));
-      renderList();
+      groups = j.groups || groups;
+      if (current && current.conv.startsWith('g:') && !groupOf(current.conv)) { current = null; $('app').classList.remove('chatting'); }
+      renderList(); renderHead();
       if (current) await loadMsgs();
     } catch (e) {}
   }
@@ -271,6 +314,7 @@
     const viewing = current && current.conv === m.conv && !document.hidden && (window.innerWidth > 720 || $('app').classList.contains('chatting'));
     if (m.from !== me.id && !viewing) c.unread++;
     convs.set(m.conv, c);
+    if (m.from !== me.id && m.from !== 'system' && !viewing) notify(m);
     if (current && current.conv === m.conv) {
       if (!msgs.some((x) => x.id === m.id)) { msgs.push(m); renderMsgs(true); }
       if (viewing) markRead();
@@ -282,15 +326,16 @@
   // ---------- 一覧 ----------
   function av(id, name, showDot) {
     const d = document.createElement('div'); d.className = 'av'; d.style.background = id === 'group' ? 'var(--main)' : colorOf(id);
-    d.textContent = id === 'group' ? '🏕️' : (name || '?').slice(0, 1).toUpperCase();
+    d.textContent = id === 'group' ? '🏕️' : String(id).startsWith('g:') ? '👥' : (name || '?').slice(0, 1).toUpperCase();
     if (showDot) { const s = document.createElement('span'); s.className = 'dot'; d.appendChild(s); }
     return d;
   }
   function preview(c) {
     if (!c || !c.last) return 'まだメッセージはありません';
     if (c.last.deleted) return '（メッセージは削除されました）';
-    const who = c.last.from === me.id ? 'あなた: ' : (c.conv === 'group' ? ((userById(c.last.from) || {}).name || '?') + ': ' : '');
-    return who + (c.last.img && !c.last.text ? '📷 写真' : c.last.text.replace(/\n/g, ' '));
+    if (c.last.from === 'system') return c.last.text;
+    const who = c.last.from === me.id ? 'あなた: ' : (isGroupConv(c.conv) ? ((userById(c.last.from) || {}).name || '?') + ': ' : '');
+    return who + (c.last.stamp ? 'スタンプ ' + c.last.stamp : c.last.img && !c.last.text ? '📷 写真' : c.last.text.replace(/\n/g, ' '));
   }
   function itemEl(convId, title, avEl, c) {
     const el = document.createElement('div');
@@ -309,6 +354,15 @@
     const s1 = document.createElement('div'); s1.className = 'sec'; s1.textContent = 'グループ'; list.appendChild(s1);
     const g = itemEl('group', 'みんな（' + users.length + '人）', av('group'), convs.get('group'));
     g.onclick = () => openConv('group'); list.appendChild(g);
+    const gs = groups.slice().sort((a, b) => ((convs.get(b.conv) || {}).last || { ts: 0 }).ts - ((convs.get(a.conv) || {}).last || { ts: 0 }).ts);
+    for (const gr of gs) {
+      const el = itemEl(gr.conv, gr.name + '（' + gr.members.length + '人）', av(gr.conv, gr.name), convs.get(gr.conv));
+      el.onclick = () => openConv(gr.conv); list.appendChild(el);
+    }
+    const add = document.createElement('div'); add.className = 'item add';
+    const aav = document.createElement('div'); aav.className = 'av'; aav.textContent = '＋';
+    add.append(aav, document.createTextNode('グループを作る'));
+    add.onclick = () => groupSheet(null); list.appendChild(add);
 
     const s2 = document.createElement('div'); s2.className = 'sec'; s2.textContent = '1対1のトーク'; list.appendChild(s2);
     const others = users.filter((u) => u.id !== me.id).map((u) => ({ u, c: convs.get(dmConv(me.id, u.id)) }));
@@ -328,7 +382,8 @@
 
   // ---------- トーク ----------
   async function openConv(conv, to) {
-    current = { conv, to: to || (conv === 'group' ? null : otherOf(conv)) };
+    current = { conv, to: to || (isGroupConv(conv) ? null : otherOf(conv)) };
+    $('stampPanel').classList.add('hidden');
     $('app').classList.add('chatting');
     renderHead(); renderList();
     msgs = []; reads = new Map(); renderMsgs(true);
@@ -338,11 +393,14 @@
   function renderHead() {
     if (!current) return;
     const h = $('headAv'); h.innerHTML = '';
-    if (current.conv === 'group') {
-      h.appendChild(av('group'));
-      $('headTitle').textContent = 'みんな';
-      const n = users.filter((u) => online.has(u.id)).length;
-      $('headSub').textContent = users.length + '人 ・ オンライン ' + n + '人';
+    $('headMenu').classList.toggle('hidden', !current.conv.startsWith('g:'));
+    if (isGroupConv(current.conv)) {
+      const gr = groupOf(current.conv);
+      h.appendChild(av(current.conv, gr ? gr.name : ''));
+      $('headTitle').textContent = current.conv === 'group' ? 'みんな' : (gr ? gr.name : '');
+      const mem = membersOf(current.conv);
+      const n = mem.filter((u) => online.has(u.id)).length;
+      $('headSub').textContent = mem.length + '人 ・ オンライン ' + n + '人';
     } else {
       const u = userById(current.to) || { id: current.to, name: '?' };
       h.appendChild(av(u.id, u.name, online.has(u.id)));
@@ -386,13 +444,17 @@
     for (const m of msgs) {
       const day = fmtDay(m.ts);
       if (day !== lastDay) { const d = document.createElement('div'); d.className = 'day'; d.textContent = day; box.appendChild(d); lastDay = day; lastFrom = null; }
+      if (m.from === 'system') {
+        const sm = document.createElement('div'); sm.className = 'sysmsg'; sm.textContent = m.text; box.appendChild(sm);
+        lastFrom = null; continue;
+      }
       const mine = m.from === me.id;
       const cont = lastFrom === m.from && m.ts - lastTs < 5 * 60000;
       const u = userById(m.from) || { id: m.from, name: '（退会）' };
       const row = document.createElement('div'); row.className = 'row' + (mine ? ' mine' : '') + (cont ? ' cont' : '');
       if (!mine) row.appendChild(av(u.id, u.name));
       const wrap = document.createElement('div'); wrap.className = 'bub-wrap';
-      if (!mine && !cont && current.conv === 'group') { const w = document.createElement('div'); w.className = 'who'; w.textContent = u.name; wrap.appendChild(w); }
+      if (!mine && !cont && isGroupConv(current.conv)) { const w = document.createElement('div'); w.className = 'who'; w.textContent = u.name; wrap.appendChild(w); }
       const del = async () => {
         if (!confirm('このメッセージを削除しますか？')) return;
         try { await api('delete', { body: { id: m.id } }); } catch (e) { alert(e.message); }
@@ -405,7 +467,11 @@
         if (mine) im.oncontextmenu = (e) => { e.preventDefault(); del(); };
         wrap.appendChild(im);
       }
-      if (m.deleted || m.text) {
+      if (m.stamp && !m.deleted) {
+        const st = document.createElement('div'); st.className = 'stamp'; st.textContent = m.stamp;
+        if (mine) st.onclick = del;
+        wrap.appendChild(st);
+      } else if (m.deleted || m.text) {
         const bub = document.createElement('div'); bub.className = 'bub' + (m.deleted ? ' del' : '');
         if (m.deleted) bub.textContent = 'メッセージは削除されました';
         else linkify(bub, m.text);
@@ -420,7 +486,7 @@
         let n = 0; for (const [uid, last] of reads) if (uid !== me.id && last >= m.id) n++;
         if (n > 0) {
           const rd = document.createElement('span'); rd.className = 'rd';
-          if (current.conv === 'group') { rd.textContent = '既読 ' + n; rd.classList.add('tap'); rd.onclick = () => showReaders(m); }
+          if (isGroupConv(current.conv)) { rd.textContent = '既読 ' + n; rd.classList.add('tap'); rd.onclick = () => showReaders(m); }
           else rd.textContent = '既読';
           tm.appendChild(rd);
         }
@@ -447,7 +513,7 @@
     const text = ta.value.trim(); if (!text || !current) return;
     $('sendBtn').disabled = true;
     try {
-      const body = current.conv === 'group' ? { conv: 'group', text } : { to: current.to, text };
+      const body = convBody({ text });
       const j = await api('send', { body });
       ta.value = ''; grow();
       onMessage(j.message);
@@ -471,11 +537,114 @@
     if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
   }
 
+  // ---------- スタンプ ----------
+  function renderStamps() {
+    const p = $('stampPanel'); p.innerHTML = '';
+    for (const s of stamps) {
+      const b = document.createElement('button'); b.type = 'button'; b.textContent = s;
+      b.onclick = async () => {
+        if (!current) return;
+        try { const j = await api('send', { body: convBody({ stamp: s }) }); onMessage(j.message); } catch (e) { alert(e.message); }
+        p.classList.add('hidden');
+      };
+      p.appendChild(b);
+    }
+  }
+  $('stampBtn').onclick = () => { $('stampPanel').classList.toggle('hidden'); const b = $('msgs'); b.scrollTop = b.scrollHeight; };
+
+  // ---------- 通知（音＋上に出るバナー） ----------
+  let notifyOn = true;
+  try { notifyOn = localStorage.getItem('hc_notify') !== 'off'; } catch (e) {}
+  const bell = () => { $('bellBtn').textContent = notifyOn ? '🔔' : '🔕'; $('bellBtn').title = notifyOn ? '通知オン：上にバナー表示（押すとオフ）' : '通知オフ（押すとオン）'; };
+  bell();
+  $('bellBtn').onclick = () => {
+    notifyOn = !notifyOn; try { localStorage.setItem('hc_notify', notifyOn ? 'on' : 'off'); } catch (e) {}
+    bell();
+  };
+  let bannerTimer = null;
+  function notify(m) {
+    if (!notifyOn) return;
+    const u = userById(m.from) || { id: m.from, name: '?' };
+    const gr = groupOf(m.conv);
+    const title = m.conv === 'group' ? u.name + '（みんな）' : gr ? u.name + '（' + gr.name + '）' : u.name;
+    const bnr = $('banner'); bnr.innerHTML = '';
+    bnr.appendChild(av(u.id, u.name));
+    const bm = document.createElement('div'); bm.className = 'bm';
+    const bt = document.createElement('div'); bt.className = 'bt'; bt.textContent = title;
+    const bp = document.createElement('div'); bp.className = 'bp';
+    bp.textContent = m.stamp ? 'スタンプ ' + m.stamp : m.img && !m.text ? '📷 写真' : m.text;
+    bm.append(bt, bp); bnr.appendChild(bm);
+    bnr.onclick = () => { bnr.classList.remove('show'); openConv(m.conv, m.conv.startsWith('dm:') ? m.from : undefined); };
+    bnr.classList.add('show');
+    clearTimeout(bannerTimer); bannerTimer = setTimeout(() => bnr.classList.remove('show'), 4000);
+  }
+
+  // ---------- グループ作成・メンバー ----------
+  function closeSheet() { $('sheet').classList.add('hidden'); }
+  $('sheet').onclick = (e) => { if (e.target.id === 'sheet') closeSheet(); };
+  function pickList(box, list) {
+    const picked = new Set();
+    for (const u of list) {
+      const row = document.createElement('label'); row.className = 'pick';
+      const cb = document.createElement('input'); cb.type = 'checkbox';
+      cb.onchange = () => cb.checked ? picked.add(u.id) : picked.delete(u.id);
+      const n = document.createElement('span'); n.textContent = u.name;
+      row.append(cb, av(u.id, u.name, online.has(u.id)), n); box.appendChild(row);
+    }
+    return picked;
+  }
+  function groupSheet(gr) {
+    const box = $('sheetBox'); box.innerHTML = '';
+    const h3 = document.createElement('h3');
+    const err = document.createElement('div'); err.className = 'err';
+    if (!gr) {
+      h3.textContent = 'グループを作る'; box.appendChild(h3);
+      const name = document.createElement('input'); name.className = 'f'; name.maxLength = 20; name.placeholder = 'グループ名（例：放課後チーム）';
+      box.appendChild(name);
+      const t = document.createElement('div'); t.className = 'sec'; t.style.padding = '12px 0 2px'; t.textContent = 'メンバーを選ぶ'; box.appendChild(t);
+      const others = users.filter((u) => u.id !== me.id);
+      const picked = pickList(box, others);
+      if (!others.length) { const n = document.createElement('div'); n.className = 'sec'; n.textContent = 'まだほかの人がいません。'; box.appendChild(n); }
+      const ok = document.createElement('button'); ok.className = 'btn'; ok.textContent = '作成する';
+      ok.onclick = async () => {
+        err.textContent = '';
+        try { const j = await api('group-create', { body: { name: name.value, members: [...picked] } }); groups.push(j.group); closeSheet(); renderList(); openConv(j.group.conv); }
+        catch (e) { err.textContent = e.message; }
+      };
+      box.append(ok, err);
+    } else {
+      h3.textContent = gr.name + '（' + gr.members.length + '人）'; box.appendChild(h3);
+      for (const u of membersOf(gr.conv)) {
+        const row = document.createElement('div'); row.className = 'pick';
+        const n = document.createElement('span'); n.textContent = u.name + (u.id === me.id ? '（あなた）' : '');
+        row.append(av(u.id, u.name, online.has(u.id)), n); box.appendChild(row);
+      }
+      const notIn = users.filter((u) => !gr.members.includes(u.id));
+      let picked = new Set();
+      if (notIn.length) {
+        const t = document.createElement('div'); t.className = 'sec'; t.style.padding = '12px 0 2px'; t.textContent = 'メンバーを追加'; box.appendChild(t);
+        picked = pickList(box, notIn);
+        const addB = document.createElement('button'); addB.className = 'btn'; addB.textContent = '追加する';
+        addB.onclick = async () => { err.textContent = ''; try { await api('group-add', { body: { id: gr.id, members: [...picked] } }); closeSheet(); resync(); } catch (e) { err.textContent = e.message; } };
+        box.appendChild(addB);
+      }
+      const leave = document.createElement('button'); leave.className = 'btn danger'; leave.textContent = 'このグループを退出する';
+      leave.onclick = async () => {
+        if (!confirm('「' + gr.name + '」を退出しますか？')) return;
+        try { await api('group-leave', { body: { id: gr.id } }); closeSheet(); groups = groups.filter((x) => x.id !== gr.id); current = null; $('app').classList.remove('chatting'); renderList(); }
+        catch (e) { err.textContent = e.message; }
+      };
+      box.append(leave, err);
+    }
+    $('sheet').classList.remove('hidden');
+  }
+  $('headMenu').onclick = () => { const gr = current && groupOf(current.conv); if (gr) groupSheet(gr); };
+
   // ---------- 既読した人 ----------
   function showReaders(m) {
     const sheet = $('readersSheet'); sheet.innerHTML = '';
     const read = [], unread = [];
-    for (const u of users) {
+    for (const u of membersOf(current.conv)) {
       if (u.id === me.id || u.created > m.ts) continue;
       ((reads.get(u.id) || 0) >= m.id ? read : unread).push(u);
     }
@@ -527,7 +696,7 @@
     try {
       const image = await shrink(f);
       const text = ta.value.trim();
-      const body = current.conv === 'group' ? { conv: 'group', text, image } : { to: current.to, text, image };
+      const body = convBody({ text, image });
       const j = await api('send', { body });
       ta.value = ''; grow();
       onMessage(j.message);

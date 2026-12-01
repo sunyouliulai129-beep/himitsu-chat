@@ -18,7 +18,7 @@ const HTML_PATH = fs.existsSync(path.join(__dirname, 'public', 'index.html'))
 // ================= 保存先 =================
 function makeFileStore() {
   const file = path.join(__dirname, 'data.json');
-  let d = { users: [], sessions: [], messages: [], reads: [], images: {}, seq: 0 };
+  let d = { users: [], sessions: [], messages: [], reads: [], images: {}, groups: [], seq: 0 };
   try { d = Object.assign(d, JSON.parse(fs.readFileSync(file, 'utf8'))); } catch (e) {}
   let t = null;
   const save = () => { clearTimeout(t); t = setTimeout(() => fs.writeFile(file, JSON.stringify(d), () => {}), 200); };
@@ -41,10 +41,16 @@ function makeFileStore() {
       const arr = d.messages.filter((m) => m.conv === conv && (!before || m.id < before));
       return arr.slice(-limit);
     },
+    async createGroup(g) { d.groups.push({ id: g.id, name: g.name, owner: g.owner, created: g.created, members: [...g.members] }); save(); },
+    async getGroup(id) { const g = d.groups.find((x) => x.id === id); return g ? { ...g, members: [...g.members] } : null; },
+    async groupsFor(userId) { return d.groups.filter((g) => g.members.includes(userId)).map((g) => ({ ...g, members: [...g.members] })); },
+    async addMembers(id, ids) { const g = d.groups.find((x) => x.id === id); if (g) { for (const u of ids) if (!g.members.includes(u)) g.members.push(u); save(); } },
+    async removeMember(id, uid) { const g = d.groups.find((x) => x.id === id); if (g) { g.members = g.members.filter((u) => u !== uid); save(); } },
     async convSummaries(userId) {
+      const myGroups = new Set(d.groups.filter((g) => g.members.includes(userId)).map((g) => 'g:' + g.id));
       const out = new Map();
       for (const m of d.messages) {
-        if (!canSee(m.conv, userId)) continue;
+        if (!(m.conv === 'group' || myGroups.has(m.conv) || dmHas(m.conv, userId))) continue;
         const s = out.get(m.conv) || { conv: m.conv, last: null, unread: 0 };
         s.last = m;
         out.set(m.conv, s);
@@ -69,7 +75,8 @@ function makePgStore(url) {
   const { Pool } = require('pg');
   const pool = new Pool({ connectionString: url, ssl: /localhost|127\.0\.0\.1/.test(url) ? false : { rejectUnauthorized: false }, max: 5 });
   const q = (sql, params) => pool.query(sql, params).then((r) => r.rows);
-  const toMsg = (r) => r && ({ id: Number(r.id), conv: r.conv, from_id: r.from_id, text: r.text, ts: Number(r.ts), deleted: r.deleted, img: r.img || null });
+  const toMsg = (r) => r && ({ id: Number(r.id), conv: r.conv, from_id: r.from_id, text: r.text, ts: Number(r.ts), deleted: r.deleted, img: r.img || null, stamp: r.stamp || null });
+  const toGroup = (rows) => { const m = new Map(); for (const r of rows) { if (!m.has(r.id)) m.set(r.id, { id: r.id, name: r.name, owner: r.owner, created: Number(r.created), members: [] }); if (r.user_id) m.get(r.id).members.push(r.user_id); } return [...m.values()]; };
   return {
     kind: 'postgres',
     async init() {
@@ -78,6 +85,9 @@ function makePgStore(url) {
       await q(`CREATE TABLE IF NOT EXISTS messages (id BIGSERIAL PRIMARY KEY, conv TEXT NOT NULL, from_id TEXT NOT NULL, text TEXT NOT NULL, ts BIGINT NOT NULL, deleted BOOLEAN NOT NULL DEFAULT FALSE)`);
       await q(`CREATE INDEX IF NOT EXISTS messages_conv_id ON messages (conv, id)`);
       await q(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS img TEXT`);
+      await q(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS stamp TEXT`);
+      await q(`CREATE TABLE IF NOT EXISTS chat_groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT NOT NULL, created BIGINT NOT NULL)`);
+      await q(`CREATE TABLE IF NOT EXISTS group_members (group_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (group_id, user_id))`);
       await q(`CREATE TABLE IF NOT EXISTS images (id TEXT PRIMARY KEY, conv TEXT NOT NULL, mime TEXT NOT NULL, data BYTEA NOT NULL, created BIGINT NOT NULL)`);
       await q(`CREATE TABLE IF NOT EXISTS reads (user_id TEXT NOT NULL, conv TEXT NOT NULL, last_id BIGINT NOT NULL, PRIMARY KEY (user_id, conv))`);
     },
@@ -89,14 +99,14 @@ function makePgStore(url) {
     async getSession(token) { return (await q('SELECT * FROM sessions WHERE token=$1', [token]))[0] || null; },
     async delSession(token) { await q('DELETE FROM sessions WHERE token=$1', [token]); },
     async addMessage(m) {
-      const r = (await q('INSERT INTO messages (conv,from_id,text,ts,img) VALUES ($1,$2,$3,$4,$5) RETURNING *', [m.conv, m.from_id, m.text, m.ts, m.img || null]))[0];
+      const r = (await q('INSERT INTO messages (conv,from_id,text,ts,img,stamp) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *', [m.conv, m.from_id, m.text, m.ts, m.img || null, m.stamp || null]))[0];
       return toMsg(r);
     },
     async getMessage(id) { return toMsg((await q('SELECT * FROM messages WHERE id=$1', [id]))[0]); },
     async deleteMessage(id) {
       const r = (await q('SELECT img FROM messages WHERE id=$1', [id]))[0];
       if (r && r.img) await q('DELETE FROM images WHERE id=$1', [r.img]);
-      await q(`UPDATE messages SET text='', img=NULL, deleted=TRUE WHERE id=$1`, [id]);
+      await q(`UPDATE messages SET text='', img=NULL, stamp=NULL, deleted=TRUE WHERE id=$1`, [id]);
     },
     async addImage(img) { await q('INSERT INTO images (id,conv,mime,data,created) VALUES ($1,$2,$3,$4,$5)', [img.id, img.conv, img.mime, img.data, Date.now()]); },
     async getImage(id) { const r = (await q('SELECT conv, mime, data FROM images WHERE id=$1', [id]))[0]; return r || null; },
@@ -106,15 +116,26 @@ function makePgStore(url) {
         : await q('SELECT * FROM messages WHERE conv=$1 ORDER BY id DESC LIMIT $2', [conv, limit]);
       return rows.reverse().map(toMsg);
     },
+    async createGroup(g) {
+      await q('INSERT INTO chat_groups (id,name,owner,created) VALUES ($1,$2,$3,$4)', [g.id, g.name, g.owner, g.created]);
+      for (const u of g.members) await q('INSERT INTO group_members (group_id,user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [g.id, u]);
+    },
+    async getGroup(id) { return toGroup(await q('SELECT g.*, gm.user_id FROM chat_groups g LEFT JOIN group_members gm ON gm.group_id=g.id WHERE g.id=$1', [id]))[0] || null; },
+    async groupsFor(userId) {
+      return toGroup(await q('SELECT g.*, gm.user_id FROM chat_groups g JOIN group_members gm ON gm.group_id=g.id WHERE g.id IN (SELECT group_id FROM group_members WHERE user_id=$1) ORDER BY g.created', [userId]));
+    },
+    async addMembers(id, ids) { for (const u of ids) await q('INSERT INTO group_members (group_id,user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [id, u]); },
+    async removeMember(id, uid) { await q('DELETE FROM group_members WHERE group_id=$1 AND user_id=$2', [id, uid]); },
     async convSummaries(userId) {
+      const gconvs = (await q('SELECT group_id FROM group_members WHERE user_id=$1', [userId])).map((r) => 'g:' + r.group_id);
       const rows = await q(
         `SELECT DISTINCT ON (m.conv) m.*,
            (SELECT COUNT(*) FROM messages u WHERE u.conv=m.conv AND u.from_id<>$1 AND NOT u.deleted
               AND u.id > COALESCE((SELECT last_id FROM reads r WHERE r.user_id=$1 AND r.conv=m.conv),0)) AS unread
          FROM messages m
-         WHERE m.conv='group' OR m.conv LIKE $2 OR m.conv LIKE $3
+         WHERE m.conv='group' OR m.conv LIKE $2 OR m.conv LIKE $3 OR m.conv = ANY($4::text[])
          ORDER BY m.conv, m.id DESC`,
-        [userId, `dm:${userId}:%`, `dm:%:${userId}`]
+        [userId, `dm:${userId}:%`, `dm:%:${userId}`, gconvs]
       );
       return rows.map((r) => ({ conv: r.conv, last: toMsg(r), unread: Number(r.unread) }));
     },
@@ -139,12 +160,23 @@ function checkPass(pass, stored) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 function dmConv(a, b) { return 'dm:' + [a, b].sort().join(':'); }
-function canSee(conv, userId) {
-  if (conv === 'group') return true;
-  const p = conv.split(':');
+function dmHas(conv, userId) {
+  const p = String(conv).split(':');
   return p.length === 3 && p[0] === 'dm' && (p[1] === userId || p[2] === userId);
 }
-function members(conv) { return conv === 'group' ? null : conv.split(':').slice(1); }
+async function canSee(conv, userId) {
+  if (conv === 'group') return true;
+  if (dmHas(conv, userId)) return true;
+  if (/^g:[0-9a-f]+$/.test(conv)) { const g = await store.getGroup(conv.slice(2)); return !!g && g.members.includes(userId); }
+  return false;
+}
+async function members(conv) {
+  if (conv === 'group') return null;
+  if (conv.startsWith('g:')) { const g = await store.getGroup(conv.slice(2)); return g ? g.members : []; }
+  return conv.split(':').slice(1);
+}
+const STAMPS = ['👍', '😂', '😭', '🥺', '😡', '🙏', '🎉', '❤️', '👀', '🤔', '😴', '🔥', '💯', '🙆', '🙅', '👋'];
+const pubGroup = (g) => ({ id: g.id, conv: 'g:' + g.id, name: g.name, owner: g.owner, members: g.members });
 
 // 連投・総当たり対策（簡易）
 const hits = new Map();
@@ -201,7 +233,7 @@ async function auth(req, url) {
   const u = await store.getUser(s.user_id);
   return u ? { user: u, token } : null;
 }
-const pub = (m) => ({ id: m.id, conv: m.conv, from: m.from_id, text: m.deleted ? '' : m.text, ts: m.ts, deleted: !!m.deleted, img: m.deleted ? null : (m.img || null) });
+const pub = (m) => ({ id: m.id, conv: m.conv, from: m.from_id, text: m.deleted ? '' : m.text, ts: m.ts, deleted: !!m.deleted, img: m.deleted ? null : (m.img || null), stamp: m.deleted ? null : (m.stamp || null) });
 const MAX_IMG = 3 * 1024 * 1024;
 
 const server = http.createServer(async (req, res) => {
@@ -237,7 +269,7 @@ const server = http.createServer(async (req, res) => {
       const a = await auth(req, url);
       if (!a) { res.writeHead(401); res.end(); return; }
       const img = await store.getImage(url.pathname.slice(5));
-      if (!img || !canSee(img.conv, a.user.id)) { res.writeHead(404); res.end(); return; }
+      if (!img || !(await canSee(img.conv, a.user.id))) { res.writeHead(404); res.end(); return; }
       res.writeHead(200, { 'Content-Type': img.mime, 'Cache-Control': 'private, max-age=31536000, immutable' });
       res.end(img.data);
       return;
@@ -286,12 +318,56 @@ const server = http.createServer(async (req, res) => {
           users: await store.listUsers(),
           convs: (await store.convSummaries(me.id)).map((s) => ({ conv: s.conv, unread: s.unread, last: pub(s.last) })),
           online: online(),
+          groups: (await store.groupsFor(me.id)).map(pubGroup),
+          stamps: STAMPS,
         });
+      }
+
+      if (action === 'group-create' && req.method === 'POST') {
+        const name = String(body.name || '').replace(/\s+/g, ' ').trim().slice(0, 20);
+        if (!name) return json(res, 400, { error: 'グループ名を入れてね。' });
+        const ids = [...new Set((Array.isArray(body.members) ? body.members : []).map(String))].slice(0, 50);
+        const valid = [];
+        for (const id of ids) if (id !== me.id && (await store.getUser(id))) valid.push(id);
+        if (!valid.length) return json(res, 400, { error: 'メンバーを1人以上選んでね。' });
+        const g = { id: crypto.randomBytes(8).toString('hex'), name, owner: me.id, created: Date.now(), members: [me.id, ...valid] };
+        await store.createGroup(g);
+        push(g.members, 'groups', { changed: true });
+        const m = await store.addMessage({ conv: 'g:' + g.id, from_id: 'system', text: me.name + ' さんがグループ「' + name + '」を作りました。', ts: Date.now(), deleted: false });
+        push(g.members, 'message', pub(m));
+        return json(res, 200, { group: pubGroup(g) });
+      }
+
+      if (action === 'group-add' && req.method === 'POST') {
+        const g = await store.getGroup(String(body.id || ''));
+        if (!g || !g.members.includes(me.id)) return json(res, 403, { error: 'このグループには入っていません。' });
+        const add = [];
+        for (const id of (Array.isArray(body.members) ? body.members : []).map(String)) if (!g.members.includes(id) && (await store.getUser(id))) add.push(id);
+        if (!add.length) return json(res, 400, { error: '追加する人を選んでね。' });
+        await store.addMembers(g.id, add);
+        const names = []; for (const id of add) names.push((await store.getUser(id)).name);
+        push([...g.members, ...add], 'groups', { changed: true });
+        const m = await store.addMessage({ conv: 'g:' + g.id, from_id: 'system', text: me.name + ' さんが ' + names.join('、') + ' さんを追加しました。', ts: Date.now(), deleted: false });
+        push([...g.members, ...add], 'message', pub(m));
+        return json(res, 200, { ok: true });
+      }
+
+      if (action === 'group-leave' && req.method === 'POST') {
+        const g = await store.getGroup(String(body.id || ''));
+        if (!g || !g.members.includes(me.id)) return json(res, 400, { error: 'このグループには入っていません。' });
+        await store.removeMember(g.id, me.id);
+        const rest = g.members.filter((u) => u !== me.id);
+        push(g.members, 'groups', { changed: true });
+        if (rest.length) {
+          const m = await store.addMessage({ conv: 'g:' + g.id, from_id: 'system', text: me.name + ' さんが退出しました。', ts: Date.now(), deleted: false });
+          push(rest, 'message', pub(m));
+        }
+        return json(res, 200, { ok: true });
       }
 
       if (action === 'messages') {
         const conv = url.searchParams.get('conv') || '';
-        if (!canSee(conv, me.id)) return json(res, 403, { error: '見られません。' });
+        if (!(await canSee(conv, me.id))) return json(res, 403, { error: '見られません。' });
         const before = Number(url.searchParams.get('before')) || 0;
         const list = await store.listMessages(conv, before, 50);
         return json(res, 200, { messages: list.map(pub), more: list.length === 50, reads: await store.getReads(conv) });
@@ -300,7 +376,9 @@ const server = http.createServer(async (req, res) => {
       if (action === 'send' && req.method === 'POST') {
         if (limited('send:' + me.id, 20, 10000)) return json(res, 429, { error: '送るのが速すぎます。少し待ってね。' });
         let conv = String(body.conv || '');
-        if (conv !== 'group') {
+        if (conv.startsWith('g:')) {
+          if (!(await canSee(conv, me.id))) return json(res, 403, { error: 'このグループには入っていません。' });
+        } else if (conv !== 'group') {
           const other = String(body.to || '');
           if (!other || other === me.id || !(await store.getUser(other))) return json(res, 400, { error: '相手が見つかりません。' });
           conv = dmConv(me.id, other);
@@ -315,11 +393,14 @@ const server = http.createServer(async (req, res) => {
           imgId = crypto.randomBytes(12).toString('hex');
           await store.addImage({ id: imgId, conv, mime: mt[1], data });
         }
-        if (!text && !imgId) return json(res, 400, { error: '空のメッセージは送れません。' });
-        const m = await store.addMessage({ conv, from_id: me.id, text, ts: Date.now(), deleted: false, img: imgId });
+        const stamp = body.stamp && STAMPS.includes(String(body.stamp)) ? String(body.stamp) : null;
+        if (body.stamp && !stamp) return json(res, 400, { error: 'そのスタンプは使えません。' });
+        if (!text && !imgId && !stamp) return json(res, 400, { error: '空のメッセージは送れません。' });
+        const m = await store.addMessage({ conv, from_id: me.id, text: stamp ? '' : text, ts: Date.now(), deleted: false, img: stamp ? null : imgId, stamp });
         await store.setRead(me.id, conv, m.id);
-        push(members(conv), 'message', pub(m));
-        push(members(conv), 'read', { conv, user: me.id, lastId: m.id });
+        const mem = await members(conv);
+        push(mem, 'message', pub(m));
+        push(mem, 'read', { conv, user: me.id, lastId: m.id });
         return json(res, 200, { message: pub(m) });
       }
 
@@ -327,16 +408,16 @@ const server = http.createServer(async (req, res) => {
         const m = await store.getMessage(Number(body.id));
         if (!m || m.from_id !== me.id) return json(res, 403, { error: '自分のメッセージだけ消せます。' });
         await store.deleteMessage(m.id);
-        push(members(m.conv), 'deleted', { id: m.id, conv: m.conv });
+        push(await members(m.conv), 'deleted', { id: m.id, conv: m.conv });
         return json(res, 200, { ok: true });
       }
 
       if (action === 'read' && req.method === 'POST') {
         const conv = String(body.conv || '');
-        if (!canSee(conv, me.id)) return json(res, 403, { error: '見られません。' });
+        if (!(await canSee(conv, me.id))) return json(res, 403, { error: '見られません。' });
         const lastId = Number(body.lastId) || 0;
         await store.setRead(me.id, conv, lastId);
-        push(members(conv), 'read', { conv, user: me.id, lastId });
+        push(await members(conv), 'read', { conv, user: me.id, lastId });
         return json(res, 200, { ok: true });
       }
 
