@@ -165,6 +165,18 @@ function push(userIds, event, data) {
   for (const id of targets) for (const res of clients.get(id) || []) { try { res.write(payload); } catch (e) {} }
 }
 function online() { return [...clients.keys()]; }
+// 画面を開いている合図（ハートビート）が途切れた人はオフラインにする
+const lastSeen = new Map(); // userId -> ts
+setInterval(() => {
+  const now = Date.now(); let changed = false;
+  for (const [id, set] of clients) {
+    if (now - (lastSeen.get(id) || 0) > 45000) {
+      for (const res of set) { try { res.end(); } catch (e) {} }
+      clients.delete(id); lastSeen.delete(id); changed = true;
+    }
+  }
+  if (changed) push(null, 'presence', { online: online() });
+}, 10000);
 setInterval(() => { for (const set of clients.values()) for (const res of set) { try { res.write(': ping\n\n'); } catch (e) {} } }, 20000);
 
 // ================= HTTP =================
@@ -208,6 +220,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
       res.write('retry: 3000\n\n');
       const id = a.user.id;
+      lastSeen.set(id, Date.now());
       const wasOnline = clients.has(id);
       if (!clients.has(id)) clients.set(id, new Set());
       clients.get(id).add(res);
@@ -262,6 +275,8 @@ const server = http.createServer(async (req, res) => {
       const a = await auth(req, url);
       if (!a) return json(res, 401, { error: 'ログインしてね。' });
       const me = a.user;
+
+      if (action === 'ping') { if (clients.has(me.id)) lastSeen.set(me.id, Date.now()); return json(res, 200, { ok: true, online: clients.has(me.id) }); }
 
       if (action === 'logout') { await store.delSession(a.token); return json(res, 200, { ok: true }); }
 

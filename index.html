@@ -217,6 +217,7 @@
   function logoutLocal() {
     token = null; try { localStorage.removeItem('hc_token'); } catch (e) {}
     if (es) { es.close(); es = null; }
+    clearInterval(hb);
     $('app').classList.add('hidden'); $('auth').classList.remove('hidden');
   }
   $('logout').onclick = async () => { try { await api('logout', { body: {} }); } catch (e) {} logoutLocal(); };
@@ -229,7 +230,7 @@
     $('meName').textContent = me.name + ' としてログイン中';
     $('auth').classList.add('hidden'); $('app').classList.remove('hidden');
     renderList();
-    connect();
+    connect(); startHeartbeat();
     if (window.innerWidth > 720) openConv('group');
   }
 
@@ -547,7 +548,23 @@
   }
   attachPull($('list')); attachPull($('msgs')); attachPull($('empty'));
 
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && current) markRead(); });
+  // ---------- オンライン表示（画面を開いている間だけ） ----------
+  let hb = null;
+  function startHeartbeat() {
+    clearInterval(hb);
+    hb = setInterval(async () => {
+      if (document.hidden || !token) return;
+      try { const j = await api('ping', { body: {} }); if (!j.online) { connect(); resync(); } } catch (e) {}
+    }, 20000);
+  }
+  function goOffline() { clearInterval(hb); hb = null; if (es) { es.close(); es = null; } }
+  document.addEventListener('visibilitychange', () => {
+    if (!token || !me) return;
+    if (document.hidden) goOffline();
+    else { connect(); startHeartbeat(); resync(); if (current) markRead(); }
+  });
+  window.addEventListener('pagehide', goOffline);
+  window.addEventListener('pageshow', (e) => { if (e.persisted && token && me) { connect(); startHeartbeat(); resync(); } });
 
   // ---------- はじめ ----------
   setMode('login');
