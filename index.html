@@ -23,6 +23,8 @@
   #viewer { position:fixed; inset:0; background:rgba(0,0,0,.9); z-index:100; display:flex; align-items:center; justify-content:center; }
   #viewer img { max-width:100%; max-height:100%; }
   #viewer button { position:absolute; top:max(12px, env(safe-area-inset-top)); right:12px; border:0; background:rgba(255,255,255,.2); color:#fff; font-size:22px; width:40px; height:40px; border-radius:50%; }
+  .bub a { color:#1a6fd6; text-decoration:underline; word-break:break-all; }
+  .row.mine .bub a { color:#0b57b8; }
   .rd.tap { cursor:pointer; text-decoration:underline; }
   #readers { position:fixed; inset:0; background:rgba(0,0,0,.35); z-index:90; display:flex; align-items:flex-end; justify-content:center; }
   #readers .sheet { background:var(--panel); width:100%; max-width:420px; max-height:70vh; overflow-y:auto; border-radius:18px 18px 0 0; padding:16px 16px max(16px, env(safe-area-inset-bottom)); }
@@ -405,7 +407,8 @@
       }
       if (m.deleted || m.text) {
         const bub = document.createElement('div'); bub.className = 'bub' + (m.deleted ? ' del' : '');
-        bub.textContent = m.deleted ? 'メッセージは削除されました' : m.text;
+        if (m.deleted) bub.textContent = 'メッセージは削除されました';
+        else linkify(bub, m.text);
         if (mine && !m.deleted) bub.onclick = del;
         wrap.appendChild(bub);
       } else if (mine) {
@@ -451,6 +454,22 @@
     } catch (err) { alert(err.message); }
     $('sendBtn').disabled = false; ta.focus();
   };
+
+  // ---------- リンク ----------
+  const URL_RE = /https?:\/\/[^\s<>"'「」（）()、。]+/g;
+  function linkify(el, text) {
+    let last = 0;
+    for (const mt of text.matchAll(URL_RE)) {
+      let url = mt[0].replace(/[.,!?！？:;]+$/, '');
+      if (mt.index > last) el.appendChild(document.createTextNode(text.slice(last, mt.index)));
+      const a = document.createElement('a');
+      a.href = url; a.textContent = url; a.target = '_blank'; a.rel = 'noopener noreferrer nofollow';
+      a.onclick = (e) => e.stopPropagation();
+      el.appendChild(a);
+      last = mt.index + url.length;
+    }
+    if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
+  }
 
   // ---------- 既読した人 ----------
   function showReaders(m) {
