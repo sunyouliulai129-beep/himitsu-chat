@@ -1,0 +1,311 @@
+// ひみつきちチャット - 合言葉を知っている友だちだけのチャット（グループ＋1対1）
+// 使い方: node server.js
+//   環境変数 INVITE_CODE  … 登録に必要な合言葉（必ず設定してください）
+//   環境変数 DATABASE_URL … PostgreSQL の接続URL（設定するとメッセージがずっと保存されます）
+//                           未設定なら data.json に保存（Renderの無料プランでは再起動で消えます）
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = Number(process.env.PORT) || 3000;
+const INVITE_CODE = process.env.INVITE_CODE || crypto.randomBytes(3).toString('hex');
+const MAX_TEXT = 1000;
+const HTML_PATH = fs.existsSync(path.join(__dirname, 'public', 'index.html'))
+  ? path.join(__dirname, 'public', 'index.html')
+  : path.join(__dirname, 'index.html');
+
+// ================= 保存先 =================
+function makeFileStore() {
+  const file = path.join(__dirname, 'data.json');
+  let d = { users: [], sessions: [], messages: [], reads: [], seq: 0 };
+  try { d = Object.assign(d, JSON.parse(fs.readFileSync(file, 'utf8'))); } catch (e) {}
+  let t = null;
+  const save = () => { clearTimeout(t); t = setTimeout(() => fs.writeFile(file, JSON.stringify(d), () => {}), 200); };
+  return {
+    kind: 'file',
+    async init() {},
+    async getUserByName(name) { return d.users.find((u) => u.name_key === name.toLowerCase()) || null; },
+    async getUser(id) { return d.users.find((u) => u.id === id) || null; },
+    async listUsers() { return d.users.map(({ id, name, created }) => ({ id, name, created })); },
+    async addUser(u) { d.users.push(u); save(); },
+    async addSession(token, userId) { d.sessions.push({ token, user_id: userId, created: Date.now() }); save(); },
+    async getSession(token) { return d.sessions.find((s) => s.token === token) || null; },
+    async delSession(token) { d.sessions = d.sessions.filter((s) => s.token !== token); save(); },
+    async addMessage(m) { m.id = ++d.seq; d.messages.push(m); save(); return m; },
+    async getMessage(id) { return d.messages.find((m) => m.id === id) || null; },
+    async deleteMessage(id) { const m = d.messages.find((x) => x.id === id); if (m) { m.text = ''; m.deleted = true; save(); } },
+    async listMessages(conv, before, limit) {
+      const arr = d.messages.filter((m) => m.conv === conv && (!before || m.id < before));
+      return arr.slice(-limit);
+    },
+    async convSummaries(userId) {
+      const out = new Map();
+      for (const m of d.messages) {
+        if (!canSee(m.conv, userId)) continue;
+        const s = out.get(m.conv) || { conv: m.conv, last: null, unread: 0 };
+        s.last = m;
+        out.set(m.conv, s);
+      }
+      for (const s of out.values()) {
+        const r = d.reads.find((x) => x.user_id === userId && x.conv === s.conv);
+        const lastRead = r ? r.last_id : 0;
+        s.unread = d.messages.filter((m) => m.conv === s.conv && m.id > lastRead && m.from_id !== userId && !m.deleted).length;
+      }
+      return [...out.values()];
+    },
+    async setRead(userId, conv, lastId) {
+      const r = d.reads.find((x) => x.user_id === userId && x.conv === conv);
+      if (r) r.last_id = Math.max(r.last_id, lastId); else d.reads.push({ user_id: userId, conv, last_id: lastId });
+      save();
+    },
+  };
+}
+
+function makePgStore(url) {
+  const { Pool } = require('pg');
+  const pool = new Pool({ connectionString: url, ssl: /localhost|127\.0\.0\.1/.test(url) ? false : { rejectUnauthorized: false }, max: 5 });
+  const q = (sql, params) => pool.query(sql, params).then((r) => r.rows);
+  const toMsg = (r) => r && ({ id: Number(r.id), conv: r.conv, from_id: r.from_id, text: r.text, ts: Number(r.ts), deleted: r.deleted });
+  return {
+    kind: 'postgres',
+    async init() {
+      await q(`CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT UNIQUE NOT NULL, pass TEXT NOT NULL, created BIGINT NOT NULL)`);
+      await q(`CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, created BIGINT NOT NULL)`);
+      await q(`CREATE TABLE IF NOT EXISTS messages (id BIGSERIAL PRIMARY KEY, conv TEXT NOT NULL, from_id TEXT NOT NULL, text TEXT NOT NULL, ts BIGINT NOT NULL, deleted BOOLEAN NOT NULL DEFAULT FALSE)`);
+      await q(`CREATE INDEX IF NOT EXISTS messages_conv_id ON messages (conv, id)`);
+      await q(`CREATE TABLE IF NOT EXISTS reads (user_id TEXT NOT NULL, conv TEXT NOT NULL, last_id BIGINT NOT NULL, PRIMARY KEY (user_id, conv))`);
+    },
+    async getUserByName(name) { return (await q('SELECT * FROM users WHERE name_key=$1', [name.toLowerCase()]))[0] || null; },
+    async getUser(id) { return (await q('SELECT * FROM users WHERE id=$1', [id]))[0] || null; },
+    async listUsers() { return (await q('SELECT id, name, created FROM users ORDER BY created')).map((u) => ({ ...u, created: Number(u.created) })); },
+    async addUser(u) { await q('INSERT INTO users (id,name,name_key,pass,created) VALUES ($1,$2,$3,$4,$5)', [u.id, u.name, u.name_key, u.pass, u.created]); },
+    async addSession(token, userId) { await q('INSERT INTO sessions (token,user_id,created) VALUES ($1,$2,$3)', [token, userId, Date.now()]); },
+    async getSession(token) { return (await q('SELECT * FROM sessions WHERE token=$1', [token]))[0] || null; },
+    async delSession(token) { await q('DELETE FROM sessions WHERE token=$1', [token]); },
+    async addMessage(m) {
+      const r = (await q('INSERT INTO messages (conv,from_id,text,ts) VALUES ($1,$2,$3,$4) RETURNING *', [m.conv, m.from_id, m.text, m.ts]))[0];
+      return toMsg(r);
+    },
+    async getMessage(id) { return toMsg((await q('SELECT * FROM messages WHERE id=$1', [id]))[0]); },
+    async deleteMessage(id) { await q(`UPDATE messages SET text='', deleted=TRUE WHERE id=$1`, [id]); },
+    async listMessages(conv, before, limit) {
+      const rows = before
+        ? await q('SELECT * FROM messages WHERE conv=$1 AND id<$2 ORDER BY id DESC LIMIT $3', [conv, before, limit])
+        : await q('SELECT * FROM messages WHERE conv=$1 ORDER BY id DESC LIMIT $2', [conv, limit]);
+      return rows.reverse().map(toMsg);
+    },
+    async convSummaries(userId) {
+      const rows = await q(
+        `SELECT DISTINCT ON (m.conv) m.*,
+           (SELECT COUNT(*) FROM messages u WHERE u.conv=m.conv AND u.from_id<>$1 AND NOT u.deleted
+              AND u.id > COALESCE((SELECT last_id FROM reads r WHERE r.user_id=$1 AND r.conv=m.conv),0)) AS unread
+         FROM messages m
+         WHERE m.conv='group' OR m.conv LIKE $2 OR m.conv LIKE $3
+         ORDER BY m.conv, m.id DESC`,
+        [userId, `dm:${userId}:%`, `dm:%:${userId}`]
+      );
+      return rows.map((r) => ({ conv: r.conv, last: toMsg(r), unread: Number(r.unread) }));
+    },
+    async setRead(userId, conv, lastId) {
+      await q(`INSERT INTO reads (user_id,conv,last_id) VALUES ($1,$2,$3)
+               ON CONFLICT (user_id,conv) DO UPDATE SET last_id=GREATEST(reads.last_id, EXCLUDED.last_id)`, [userId, conv, lastId]);
+    },
+  };
+}
+
+const store = process.env.DATABASE_URL ? makePgStore(process.env.DATABASE_URL) : makeFileStore();
+
+// ================= ユーティリティ =================
+function hashPass(pass, salt = crypto.randomBytes(16).toString('hex')) {
+  return salt + ':' + crypto.scryptSync(pass, salt, 32).toString('hex');
+}
+function checkPass(pass, stored) {
+  const [salt, h] = stored.split(':');
+  const a = Buffer.from(h, 'hex');
+  const b = crypto.scryptSync(pass, salt, 32);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+function dmConv(a, b) { return 'dm:' + [a, b].sort().join(':'); }
+function canSee(conv, userId) {
+  if (conv === 'group') return true;
+  const p = conv.split(':');
+  return p.length === 3 && p[0] === 'dm' && (p[1] === userId || p[2] === userId);
+}
+function members(conv) { return conv === 'group' ? null : conv.split(':').slice(1); }
+
+// 連投・総当たり対策（簡易）
+const hits = new Map();
+function limited(key, max, windowMs) {
+  const now = Date.now();
+  const arr = (hits.get(key) || []).filter((t) => now - t < windowMs);
+  arr.push(now);
+  hits.set(key, arr);
+  return arr.length > max;
+}
+setInterval(() => { const now = Date.now(); for (const [k, v] of hits) if (!v.some((t) => now - t < 600000)) hits.delete(k); }, 60000);
+
+// ================= リアルタイム（SSE） =================
+const clients = new Map(); // userId -> Set(res)
+function push(userIds, event, data) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  const targets = userIds || [...clients.keys()];
+  for (const id of targets) for (const res of clients.get(id) || []) { try { res.write(payload); } catch (e) {} }
+}
+function online() { return [...clients.keys()]; }
+setInterval(() => { for (const set of clients.values()) for (const res of set) { try { res.write(': ping\n\n'); } catch (e) {} } }, 20000);
+
+// ================= HTTP =================
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', (c) => { size += c.length; if (size > 20000) { reject(new Error('too large')); req.destroy(); return; } chunks.push(c); });
+    req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch (e) { reject(e); } });
+    req.on('error', reject);
+  });
+}
+function json(res, code, obj) {
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(obj));
+}
+async function auth(req, url) {
+  const h = req.headers.authorization || '';
+  const token = h.startsWith('Bearer ') ? h.slice(7) : url.searchParams.get('token');
+  if (!token) return null;
+  const s = await store.getSession(token);
+  if (!s) return null;
+  const u = await store.getUser(s.user_id);
+  return u ? { user: u, token } : null;
+}
+const pub = (m) => ({ id: m.id, conv: m.conv, from: m.from_id, text: m.deleted ? '' : m.text, ts: m.ts, deleted: !!m.deleted });
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+  try {
+    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY' });
+      res.end(fs.readFileSync(HTML_PATH));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/events') {
+      const a = await auth(req, url);
+      if (!a) { res.writeHead(401); res.end(); return; }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
+      res.write('retry: 3000\n\n');
+      const id = a.user.id;
+      const wasOnline = clients.has(id);
+      if (!clients.has(id)) clients.set(id, new Set());
+      clients.get(id).add(res);
+      if (!wasOnline) push(null, 'presence', { online: online() });
+      else res.write(`event: presence\ndata: ${JSON.stringify({ online: online() })}\n\n`);
+      req.on('close', () => {
+        const set = clients.get(id);
+        if (set) { set.delete(res); if (!set.size) { clients.delete(id); push(null, 'presence', { online: online() }); } }
+      });
+      return;
+    }
+
+    if (url.pathname.startsWith('/api/')) {
+      const action = url.pathname.slice(5);
+      const body = req.method === 'POST' ? await readBody(req) : {};
+
+      if (action === 'signup' && req.method === 'POST') {
+        if (limited('signup:' + ip, 10, 600000)) return json(res, 429, { error: '少し時間をおいてから試してね。' });
+        if (String(body.invite || '').trim() !== INVITE_CODE) return json(res, 400, { error: '合言葉がちがいます。' });
+        const name = String(body.name || '').trim();
+        const pass = String(body.pass || '');
+        if (!/^[^\s<>]{1,16}$/.test(name)) return json(res, 400, { error: '名前は16文字まで（空白なし）にしてね。' });
+        if (pass.length < 6) return json(res, 400, { error: 'パスワードは6文字以上にしてね。' });
+        if (await store.getUserByName(name)) return json(res, 400, { error: 'その名前はもう使われています。' });
+        const u = { id: crypto.randomBytes(8).toString('hex'), name, name_key: name.toLowerCase(), pass: hashPass(pass), created: Date.now() };
+        await store.addUser(u);
+        const token = crypto.randomBytes(24).toString('hex');
+        await store.addSession(token, u.id);
+        push(null, 'users', { users: await store.listUsers() });
+        return json(res, 200, { token, me: { id: u.id, name: u.name } });
+      }
+
+      if (action === 'login' && req.method === 'POST') {
+        if (limited('login:' + ip, 15, 600000)) return json(res, 429, { error: '少し時間をおいてから試してね。' });
+        const u = await store.getUserByName(String(body.name || '').trim());
+        if (!u || !checkPass(String(body.pass || ''), u.pass)) return json(res, 400, { error: '名前かパスワードがちがいます。' });
+        const token = crypto.randomBytes(24).toString('hex');
+        await store.addSession(token, u.id);
+        return json(res, 200, { token, me: { id: u.id, name: u.name } });
+      }
+
+      const a = await auth(req, url);
+      if (!a) return json(res, 401, { error: 'ログインしてね。' });
+      const me = a.user;
+
+      if (action === 'logout') { await store.delSession(a.token); return json(res, 200, { ok: true }); }
+
+      if (action === 'bootstrap') {
+        return json(res, 200, {
+          me: { id: me.id, name: me.name },
+          users: await store.listUsers(),
+          convs: (await store.convSummaries(me.id)).map((s) => ({ conv: s.conv, unread: s.unread, last: pub(s.last) })),
+          online: online(),
+        });
+      }
+
+      if (action === 'messages') {
+        const conv = url.searchParams.get('conv') || '';
+        if (!canSee(conv, me.id)) return json(res, 403, { error: '見られません。' });
+        const before = Number(url.searchParams.get('before')) || 0;
+        const list = await store.listMessages(conv, before, 50);
+        return json(res, 200, { messages: list.map(pub), more: list.length === 50 });
+      }
+
+      if (action === 'send' && req.method === 'POST') {
+        if (limited('send:' + me.id, 20, 10000)) return json(res, 429, { error: '送るのが速すぎます。少し待ってね。' });
+        let conv = String(body.conv || '');
+        if (conv !== 'group') {
+          const other = String(body.to || '');
+          if (!other || other === me.id || !(await store.getUser(other))) return json(res, 400, { error: '相手が見つかりません。' });
+          conv = dmConv(me.id, other);
+        }
+        const text = String(body.text || '').replace(/\r/g, '').trim().slice(0, MAX_TEXT);
+        if (!text) return json(res, 400, { error: '空のメッセージは送れません。' });
+        const m = await store.addMessage({ conv, from_id: me.id, text, ts: Date.now(), deleted: false });
+        await store.setRead(me.id, conv, m.id);
+        push(members(conv), 'message', pub(m));
+        return json(res, 200, { message: pub(m) });
+      }
+
+      if (action === 'delete' && req.method === 'POST') {
+        const m = await store.getMessage(Number(body.id));
+        if (!m || m.from_id !== me.id) return json(res, 403, { error: '自分のメッセージだけ消せます。' });
+        await store.deleteMessage(m.id);
+        push(members(m.conv), 'deleted', { id: m.id, conv: m.conv });
+        return json(res, 200, { ok: true });
+      }
+
+      if (action === 'read' && req.method === 'POST') {
+        const conv = String(body.conv || '');
+        if (!canSee(conv, me.id)) return json(res, 403, { error: '見られません。' });
+        await store.setRead(me.id, conv, Number(body.lastId) || 0);
+        return json(res, 200, { ok: true });
+      }
+
+      return json(res, 404, { error: 'not found' });
+    }
+
+    res.writeHead(404); res.end('not found');
+  } catch (e) {
+    console.error(e);
+    if (!res.headersSent) json(res, 500, { error: 'エラーが起きました。' });
+  }
+});
+
+store.init().then(() => {
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log('');
+    console.log('  ひみつきちチャット 起動しました！ (port ' + PORT + ')');
+    console.log('  保存先: ' + (store.kind === 'postgres' ? 'PostgreSQL（ずっと保存）' : 'data.json'));
+    if (!process.env.INVITE_CODE) console.log('  ※ INVITE_CODE が未設定なので、今回の合言葉は「' + INVITE_CODE + '」です');
+    console.log('');
+  });
+}).catch((e) => { console.error('起動に失敗しました:', e.message); process.exit(1); });
