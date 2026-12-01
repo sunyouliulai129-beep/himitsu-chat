@@ -23,6 +23,14 @@
   #viewer { position:fixed; inset:0; background:rgba(0,0,0,.9); z-index:100; display:flex; align-items:center; justify-content:center; }
   #viewer img { max-width:100%; max-height:100%; }
   #viewer button { position:absolute; top:max(12px, env(safe-area-inset-top)); right:12px; border:0; background:rgba(255,255,255,.2); color:#fff; font-size:22px; width:40px; height:40px; border-radius:50%; }
+  .rd.tap { cursor:pointer; text-decoration:underline; }
+  #readers { position:fixed; inset:0; background:rgba(0,0,0,.35); z-index:90; display:flex; align-items:flex-end; justify-content:center; }
+  #readers .sheet { background:var(--panel); width:100%; max-width:420px; max-height:70vh; overflow-y:auto; border-radius:18px 18px 0 0; padding:16px 16px max(16px, env(safe-area-inset-bottom)); }
+  #readers h3 { margin:0 0 4px; font-size:16px; }
+  #readers .sub { font-size:12px; color:var(--sub); margin-bottom:10px; }
+  #readers .who-row { display:flex; align-items:center; gap:10px; padding:7px 0; font-size:15px; }
+  #readers .who-row .av { width:32px; height:32px; font-size:13px; }
+  #readers .sec2 { font-size:12px; color:var(--sub); margin:12px 0 2px; }
   #sending { font-size:12px; color:var(--sub); padding:0 12px 6px; background:var(--panel); }
 
   /* 入口 */
@@ -150,6 +158,7 @@
 </div>
 
 <div id="ptr">↓ 引っぱって更新</div>
+<div id="readers" class="hidden"><div class="sheet" id="readersSheet"></div></div>
 <div id="viewer" class="hidden"><img id="viewerImg" alt=""><button id="viewerClose" aria-label="閉じる">×</button></div>
 <script>
 (() => {
@@ -405,7 +414,12 @@
       const tm = document.createElement('div'); tm.className = 'tm';
       if (mine && !m.deleted) {
         let n = 0; for (const [uid, last] of reads) if (uid !== me.id && last >= m.id) n++;
-        if (n > 0) { const rd = document.createElement('span'); rd.className = 'rd'; rd.textContent = current.conv === 'group' ? '既読 ' + n : '既読'; tm.appendChild(rd); }
+        if (n > 0) {
+          const rd = document.createElement('span'); rd.className = 'rd';
+          if (current.conv === 'group') { rd.textContent = '既読 ' + n; rd.classList.add('tap'); rd.onclick = () => showReaders(m); }
+          else rd.textContent = '既読';
+          tm.appendChild(rd);
+        }
       }
       const t = document.createElement('span'); t.textContent = fmtTime(m.ts); tm.appendChild(t);
       row.appendChild(tm);
@@ -436,6 +450,33 @@
     } catch (err) { alert(err.message); }
     $('sendBtn').disabled = false; ta.focus();
   };
+
+  // ---------- 既読した人 ----------
+  function showReaders(m) {
+    const sheet = $('readersSheet'); sheet.innerHTML = '';
+    const read = [], unread = [];
+    for (const u of users) {
+      if (u.id === me.id || u.created > m.ts) continue;
+      ((reads.get(u.id) || 0) >= m.id ? read : unread).push(u);
+    }
+    const h = document.createElement('h3'); h.textContent = '既読 ' + read.length + '人';
+    const s = document.createElement('div'); s.className = 'sub'; s.textContent = (m.text || '📷 写真').slice(0, 40);
+    sheet.append(h, s);
+    const addRows = (title, list) => {
+      if (!list.length) return;
+      const t = document.createElement('div'); t.className = 'sec2'; t.textContent = title; sheet.appendChild(t);
+      for (const u of list) {
+        const r = document.createElement('div'); r.className = 'who-row';
+        r.appendChild(av(u.id, u.name));
+        const n = document.createElement('span'); n.textContent = u.name; r.appendChild(n);
+        sheet.appendChild(r);
+      }
+    };
+    addRows('読んだ人', read);
+    addRows('まだ読んでいない人', unread);
+    $('readers').classList.remove('hidden');
+  }
+  $('readers').onclick = (e) => { if (e.target.id === 'readers') $('readers').classList.add('hidden'); };
 
   // ---------- 写真 ----------
   $('viewerClose').onclick = () => $('viewer').classList.add('hidden');
