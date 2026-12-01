@@ -18,7 +18,7 @@ const HTML_PATH = fs.existsSync(path.join(__dirname, 'public', 'index.html'))
 // ================= 保存先 =================
 function makeFileStore() {
   const file = path.join(__dirname, 'data.json');
-  let d = { users: [], sessions: [], messages: [], reads: [], seq: 0 };
+  let d = { users: [], sessions: [], messages: [], reads: [], images: {}, seq: 0 };
   try { d = Object.assign(d, JSON.parse(fs.readFileSync(file, 'utf8'))); } catch (e) {}
   let t = null;
   const save = () => { clearTimeout(t); t = setTimeout(() => fs.writeFile(file, JSON.stringify(d), () => {}), 200); };
@@ -34,7 +34,9 @@ function makeFileStore() {
     async delSession(token) { d.sessions = d.sessions.filter((s) => s.token !== token); save(); },
     async addMessage(m) { m.id = ++d.seq; d.messages.push(m); save(); return m; },
     async getMessage(id) { return d.messages.find((m) => m.id === id) || null; },
-    async deleteMessage(id) { const m = d.messages.find((x) => x.id === id); if (m) { m.text = ''; m.deleted = true; save(); } },
+    async deleteMessage(id) { const m = d.messages.find((x) => x.id === id); if (m) { if (m.img) delete d.images[m.img]; m.text = ''; m.img = null; m.deleted = true; save(); } },
+    async addImage(img) { d.images[img.id] = { conv: img.conv, mime: img.mime, data: img.data.toString('base64') }; save(); },
+    async getImage(id) { const i = d.images[id]; return i ? { conv: i.conv, mime: i.mime, data: Buffer.from(i.data, 'base64') } : null; },
     async listMessages(conv, before, limit) {
       const arr = d.messages.filter((m) => m.conv === conv && (!before || m.id < before));
       return arr.slice(-limit);
@@ -67,7 +69,7 @@ function makePgStore(url) {
   const { Pool } = require('pg');
   const pool = new Pool({ connectionString: url, ssl: /localhost|127\.0\.0\.1/.test(url) ? false : { rejectUnauthorized: false }, max: 5 });
   const q = (sql, params) => pool.query(sql, params).then((r) => r.rows);
-  const toMsg = (r) => r && ({ id: Number(r.id), conv: r.conv, from_id: r.from_id, text: r.text, ts: Number(r.ts), deleted: r.deleted });
+  const toMsg = (r) => r && ({ id: Number(r.id), conv: r.conv, from_id: r.from_id, text: r.text, ts: Number(r.ts), deleted: r.deleted, img: r.img || null });
   return {
     kind: 'postgres',
     async init() {
@@ -75,6 +77,8 @@ function makePgStore(url) {
       await q(`CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, created BIGINT NOT NULL)`);
       await q(`CREATE TABLE IF NOT EXISTS messages (id BIGSERIAL PRIMARY KEY, conv TEXT NOT NULL, from_id TEXT NOT NULL, text TEXT NOT NULL, ts BIGINT NOT NULL, deleted BOOLEAN NOT NULL DEFAULT FALSE)`);
       await q(`CREATE INDEX IF NOT EXISTS messages_conv_id ON messages (conv, id)`);
+      await q(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS img TEXT`);
+      await q(`CREATE TABLE IF NOT EXISTS images (id TEXT PRIMARY KEY, conv TEXT NOT NULL, mime TEXT NOT NULL, data BYTEA NOT NULL, created BIGINT NOT NULL)`);
       await q(`CREATE TABLE IF NOT EXISTS reads (user_id TEXT NOT NULL, conv TEXT NOT NULL, last_id BIGINT NOT NULL, PRIMARY KEY (user_id, conv))`);
     },
     async getUserByName(name) { return (await q('SELECT * FROM users WHERE name_key=$1', [name.toLowerCase()]))[0] || null; },
@@ -85,11 +89,17 @@ function makePgStore(url) {
     async getSession(token) { return (await q('SELECT * FROM sessions WHERE token=$1', [token]))[0] || null; },
     async delSession(token) { await q('DELETE FROM sessions WHERE token=$1', [token]); },
     async addMessage(m) {
-      const r = (await q('INSERT INTO messages (conv,from_id,text,ts) VALUES ($1,$2,$3,$4) RETURNING *', [m.conv, m.from_id, m.text, m.ts]))[0];
+      const r = (await q('INSERT INTO messages (conv,from_id,text,ts,img) VALUES ($1,$2,$3,$4,$5) RETURNING *', [m.conv, m.from_id, m.text, m.ts, m.img || null]))[0];
       return toMsg(r);
     },
     async getMessage(id) { return toMsg((await q('SELECT * FROM messages WHERE id=$1', [id]))[0]); },
-    async deleteMessage(id) { await q(`UPDATE messages SET text='', deleted=TRUE WHERE id=$1`, [id]); },
+    async deleteMessage(id) {
+      const r = (await q('SELECT img FROM messages WHERE id=$1', [id]))[0];
+      if (r && r.img) await q('DELETE FROM images WHERE id=$1', [r.img]);
+      await q(`UPDATE messages SET text='', img=NULL, deleted=TRUE WHERE id=$1`, [id]);
+    },
+    async addImage(img) { await q('INSERT INTO images (id,conv,mime,data,created) VALUES ($1,$2,$3,$4,$5)', [img.id, img.conv, img.mime, img.data, Date.now()]); },
+    async getImage(id) { const r = (await q('SELECT conv, mime, data FROM images WHERE id=$1', [id]))[0]; return r || null; },
     async listMessages(conv, before, limit) {
       const rows = before
         ? await q('SELECT * FROM messages WHERE conv=$1 AND id<$2 ORDER BY id DESC LIMIT $3', [conv, before, limit])
@@ -158,10 +168,10 @@ function online() { return [...clients.keys()]; }
 setInterval(() => { for (const set of clients.values()) for (const res of set) { try { res.write(': ping\n\n'); } catch (e) {} } }, 20000);
 
 // ================= HTTP =================
-function readBody(req) {
+function readBody(req, limit = 20000) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
-    req.on('data', (c) => { size += c.length; if (size > 20000) { reject(new Error('too large')); req.destroy(); return; } chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('too large')); req.destroy(); return; } chunks.push(c); });
     req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch (e) { reject(e); } });
     req.on('error', reject);
   });
@@ -179,7 +189,8 @@ async function auth(req, url) {
   const u = await store.getUser(s.user_id);
   return u ? { user: u, token } : null;
 }
-const pub = (m) => ({ id: m.id, conv: m.conv, from: m.from_id, text: m.deleted ? '' : m.text, ts: m.ts, deleted: !!m.deleted });
+const pub = (m) => ({ id: m.id, conv: m.conv, from: m.from_id, text: m.deleted ? '' : m.text, ts: m.ts, deleted: !!m.deleted, img: m.deleted ? null : (m.img || null) });
+const MAX_IMG = 3 * 1024 * 1024;
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -209,9 +220,19 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname.startsWith('/img/')) {
+      const a = await auth(req, url);
+      if (!a) { res.writeHead(401); res.end(); return; }
+      const img = await store.getImage(url.pathname.slice(5));
+      if (!img || !canSee(img.conv, a.user.id)) { res.writeHead(404); res.end(); return; }
+      res.writeHead(200, { 'Content-Type': img.mime, 'Cache-Control': 'private, max-age=31536000, immutable' });
+      res.end(img.data);
+      return;
+    }
+
     if (url.pathname.startsWith('/api/')) {
       const action = url.pathname.slice(5);
-      const body = req.method === 'POST' ? await readBody(req) : {};
+      const body = req.method === 'POST' ? await readBody(req, action === 'send' ? MAX_IMG * 1.4 + 10000 : 20000) : {};
 
       if (action === 'signup' && req.method === 'POST') {
         if (limited('signup:' + ip, 10, 600000)) return json(res, 429, { error: '少し時間をおいてから試してね。' });
@@ -270,8 +291,17 @@ const server = http.createServer(async (req, res) => {
           conv = dmConv(me.id, other);
         }
         const text = String(body.text || '').replace(/\r/g, '').trim().slice(0, MAX_TEXT);
-        if (!text) return json(res, 400, { error: '空のメッセージは送れません。' });
-        const m = await store.addMessage({ conv, from_id: me.id, text, ts: Date.now(), deleted: false });
+        let imgId = null;
+        if (body.image) {
+          const mt = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/.exec(String(body.image));
+          if (!mt) return json(res, 400, { error: '写真を送れませんでした。' });
+          const data = Buffer.from(mt[2], 'base64');
+          if (data.length > MAX_IMG) return json(res, 400, { error: '写真が大きすぎます。' });
+          imgId = crypto.randomBytes(12).toString('hex');
+          await store.addImage({ id: imgId, conv, mime: mt[1], data });
+        }
+        if (!text && !imgId) return json(res, 400, { error: '空のメッセージは送れません。' });
+        const m = await store.addMessage({ conv, from_id: me.id, text, ts: Date.now(), deleted: false, img: imgId });
         await store.setRead(me.id, conv, m.id);
         push(members(conv), 'message', pub(m));
         push(members(conv), 'read', { conv, user: me.id, lastId: m.id });
