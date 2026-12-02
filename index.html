@@ -93,6 +93,9 @@
   .item:hover { background:#f6f2ea; }
   .item.on { background:var(--main-l); }
   .av { width:40px; height:40px; border-radius:50%; display:flex; align-items:center; justify-content:center; color:#fff; font-weight:bold; flex-shrink:0; position:relative; font-size:16px; }
+  .av.emoji { font-weight:normal; line-height:1; font-size:22px; }
+  .row .av.emoji, #sheet .pick .av.emoji, #readers .who-row .av.emoji { font-size:17px; }
+  #banner .av.emoji { font-size:19px; }
   .av .dot { position:absolute; right:-1px; bottom:-1px; width:12px; height:12px; border-radius:50%; background:#3cc46b; border:2px solid var(--panel); }
   .meta { flex:1; min-width:0; }
   .meta .n { font-size:15px; font-weight:bold; }
@@ -165,7 +168,7 @@
   <aside id="side">
     <div class="side-head">
       <div><b>🏕️ ひみつきち</b><div class="me" id="meName"></div></div>
-      <div><button class="link" id="bellBtn" title="通知">🔔</button><button class="link" id="logout">ログアウト</button></div>
+      <div><button class="link" id="iconBtn" title="アイコンを変える">😊</button><button class="link" id="bellBtn" title="通知">🔔</button><button class="link" id="logout">ログアウト</button></div>
     </div>
     <div id="list"></div>
   </aside>
@@ -326,7 +329,9 @@
   // ---------- 一覧 ----------
   function av(id, name, showDot) {
     const d = document.createElement('div'); d.className = 'av'; d.style.background = id === 'group' ? 'var(--main)' : colorOf(id);
-    d.textContent = id === 'group' ? '🏕️' : String(id).startsWith('g:') ? '👥' : (name || '?').slice(0, 1).toUpperCase();
+    const avImg = id === 'rakugaki' ? '🎨' : (id === 'group' || String(id).startsWith('g:') ? '' : ((userById(id) || {}).avatar || ''));
+    if (avImg) { d.textContent = avImg; d.style.background = 'var(--panel)'; d.classList.add('emoji'); }
+    else d.textContent = id === 'group' ? '🏕️' : String(id).startsWith('g:') ? '👥' : (name || '?').slice(0, 1).toUpperCase();
     if (showDot) { const s = document.createElement('span'); s.className = 'dot'; d.appendChild(s); }
     return d;
   }
@@ -334,7 +339,7 @@
     if (!c || !c.last) return 'まだメッセージはありません';
     if (c.last.deleted) return '（メッセージは削除されました）';
     if (c.last.from === 'system') return c.last.text;
-    const who = c.last.from === me.id ? 'あなた: ' : (isGroupConv(c.conv) ? ((userById(c.last.from) || {}).name || '?') + ': ' : '');
+    const who = c.last.from === me.id ? 'あなた: ' : (isGroupConv(c.conv) ? ((c.last.from === 'rakugaki' ? 'らくがきリレー' : (userById(c.last.from) || {}).name) || '?') + ': ' : '');
     return who + (c.last.stamp ? 'スタンプ ' + c.last.stamp : c.last.img && !c.last.text ? '📷 写真' : c.last.text.replace(/\n/g, ' '));
   }
   function itemEl(convId, title, avEl, c) {
@@ -450,7 +455,7 @@
       }
       const mine = m.from === me.id;
       const cont = lastFrom === m.from && m.ts - lastTs < 5 * 60000;
-      const u = userById(m.from) || { id: m.from, name: '（退会）' };
+      const u = m.from === 'rakugaki' ? { id: 'rakugaki', name: 'らくがきリレー' } : (userById(m.from) || { id: m.from, name: '（退会）' });
       const row = document.createElement('div'); row.className = 'row' + (mine ? ' mine' : '') + (cont ? ' cont' : '');
       if (!mine) row.appendChild(av(u.id, u.name));
       const wrap = document.createElement('div'); wrap.className = 'bub-wrap';
@@ -653,6 +658,33 @@
     $('sheet').classList.remove('hidden');
   }
   $('headMenu').onclick = () => { const gr = current && groupOf(current.conv); if (gr) groupSheet(gr); };
+
+  // ---------- アイコン（アバター）を変える ----------
+  const AVATARS = ['😀','😎','🤩','😊','🥳','😺','🐶','🐱','🐰','🐻','🐼','🦊','🦁','🐯','🐸','🐥','🐧','🦉','🦄','🐢','🐙','🦖','🌸','🌈','⭐','🔥','⚡','🍓','🍎','🍕','🍦','⚽','🎮','🎸','🎨','🚀','👑','💎','👻','🤖'];
+  function avatarSheet() {
+    const box = $('sheetBox'); box.innerHTML = '';
+    const h3 = document.createElement('h3'); h3.textContent = 'アイコンを選ぶ'; box.appendChild(h3);
+    const mine = (userById(me.id) || {}).avatar || '';
+    const grid = document.createElement('div');
+    grid.style.cssText = 'display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin:10px 0';
+    const choose = async (emoji) => {
+      try { await api('set-avatar', { body: { avatar: emoji } }); const u = userById(me.id); if (u) u.avatar = emoji; closeSheet(); renderList(); if (current) openConv(current.conv, current.to); }
+      catch (e) { alert(e.message); }
+    };
+    for (const em of AVATARS) {
+      const b = document.createElement('button');
+      b.textContent = em; b.title = em;
+      b.style.cssText = 'font-size:26px;padding:8px 0;border:2px solid ' + (em === mine ? 'var(--main)' : 'var(--line)') + ';border-radius:12px;background:' + (em === mine ? 'var(--main-l)' : '#fff') + ';cursor:pointer';
+      b.onclick = () => choose(em);
+      grid.appendChild(b);
+    }
+    box.appendChild(grid);
+    const reset = document.createElement('button'); reset.className = 'btn'; reset.textContent = '文字（頭文字）にもどす';
+    reset.onclick = () => choose('');
+    box.appendChild(reset);
+    $('sheet').classList.remove('hidden');
+  }
+  $('iconBtn').onclick = avatarSheet;
 
   // ---------- 既読した人 ----------
   function showReaders(m) {

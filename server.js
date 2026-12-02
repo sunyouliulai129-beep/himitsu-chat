@@ -27,8 +27,9 @@ function makeFileStore() {
     async init() {},
     async getUserByName(name) { return d.users.find((u) => u.name_key === name.toLowerCase()) || null; },
     async getUser(id) { return d.users.find((u) => u.id === id) || null; },
-    async listUsers() { return d.users.map(({ id, name, created }) => ({ id, name, created })); },
+    async listUsers() { return d.users.map(({ id, name, created, avatar }) => ({ id, name, created, avatar: avatar || '' })); },
     async addUser(u) { d.users.push(u); save(); },
+    async setAvatar(id, avatar) { const u = d.users.find((x) => x.id === id); if (u) { u.avatar = avatar; save(); } },
     async addSession(token, userId) { d.sessions.push({ token, user_id: userId, created: Date.now() }); save(); },
     async getSession(token) { return d.sessions.find((s) => s.token === token) || null; },
     async delSession(token) { d.sessions = d.sessions.filter((s) => s.token !== token); save(); },
@@ -81,6 +82,7 @@ function makePgStore(url) {
     kind: 'postgres',
     async init() {
       await q(`CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT UNIQUE NOT NULL, pass TEXT NOT NULL, created BIGINT NOT NULL)`);
+      await q(`ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar TEXT`);
       await q(`CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, created BIGINT NOT NULL)`);
       await q(`CREATE TABLE IF NOT EXISTS messages (id BIGSERIAL PRIMARY KEY, conv TEXT NOT NULL, from_id TEXT NOT NULL, text TEXT NOT NULL, ts BIGINT NOT NULL, deleted BOOLEAN NOT NULL DEFAULT FALSE)`);
       await q(`CREATE INDEX IF NOT EXISTS messages_conv_id ON messages (conv, id)`);
@@ -93,8 +95,9 @@ function makePgStore(url) {
     },
     async getUserByName(name) { return (await q('SELECT * FROM users WHERE name_key=$1', [name.toLowerCase()]))[0] || null; },
     async getUser(id) { return (await q('SELECT * FROM users WHERE id=$1', [id]))[0] || null; },
-    async listUsers() { return (await q('SELECT id, name, created FROM users ORDER BY created')).map((u) => ({ ...u, created: Number(u.created) })); },
-    async addUser(u) { await q('INSERT INTO users (id,name,name_key,pass,created) VALUES ($1,$2,$3,$4,$5)', [u.id, u.name, u.name_key, u.pass, u.created]); },
+    async listUsers() { return (await q('SELECT id, name, created, avatar FROM users ORDER BY created')).map((u) => ({ id: u.id, name: u.name, created: Number(u.created), avatar: u.avatar || '' })); },
+    async addUser(u) { await q('INSERT INTO users (id,name,name_key,pass,created,avatar) VALUES ($1,$2,$3,$4,$5,$6)', [u.id, u.name, u.name_key, u.pass, u.created, u.avatar || '']); },
+    async setAvatar(id, avatar) { await q('UPDATE users SET avatar=$2 WHERE id=$1', [id, avatar]); },
     async addSession(token, userId) { await q('INSERT INTO sessions (token,user_id,created) VALUES ($1,$2,$3)', [token, userId, Date.now()]); },
     async getSession(token) { return (await q('SELECT * FROM sessions WHERE token=$1', [token]))[0] || null; },
     async delSession(token) { await q('DELETE FROM sessions WHERE token=$1', [token]); },
@@ -277,7 +280,7 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname.startsWith('/api/')) {
       const action = url.pathname.slice(5);
-      const body = req.method === 'POST' ? await readBody(req, action === 'send' ? MAX_IMG * 1.4 + 10000 : 20000) : {};
+      const body = req.method === 'POST' ? await readBody(req, action === 'send' ? MAX_IMG * 1.4 + 10000 : action === 'hook' ? 16 * 1024 * 1024 : 20000) : {};
 
       if (action === 'signup' && req.method === 'POST') {
         if (limited('signup:' + ip, 10, 600000)) return json(res, 429, { error: '少し時間をおいてから試してね。' });
@@ -287,7 +290,7 @@ const server = http.createServer(async (req, res) => {
         if (!/^[^\s<>]{1,16}$/.test(name)) return json(res, 400, { error: '名前は16文字まで（空白なし）にしてね。' });
         if (pass.length < 6) return json(res, 400, { error: 'パスワードは6文字以上にしてね。' });
         if (await store.getUserByName(name)) return json(res, 400, { error: 'その名前はもう使われています。' });
-        const u = { id: crypto.randomBytes(8).toString('hex'), name, name_key: name.toLowerCase(), pass: hashPass(pass), created: Date.now() };
+        const u = { id: crypto.randomBytes(8).toString('hex'), name, name_key: name.toLowerCase(), pass: hashPass(pass), created: Date.now(), avatar: '' };
         await store.addUser(u);
         const token = crypto.randomBytes(24).toString('hex');
         await store.addSession(token, u.id);
@@ -302,6 +305,42 @@ const server = http.createServer(async (req, res) => {
         const token = crypto.randomBytes(24).toString('hex');
         await store.addSession(token, u.id);
         return json(res, 200, { token, me: { id: u.id, name: u.name } });
+      }
+
+      // 外部サイト（らくがきリレー）からの自動投稿。合言葉HOOK_SECRETで認証。
+      if (action === 'hook' && req.method === 'POST') {
+        const SECRET = process.env.HOOK_SECRET;
+        if (!SECRET) return json(res, 404, { error: 'hook disabled' });
+        if (String(body.secret || '') !== SECRET) return json(res, 403, { error: 'secret' });
+        if (limited('hook', 20, 600000)) return json(res, 429, { error: 'busy' });
+        const conv = 'group';
+        const albums = Array.isArray(body.albums) ? body.albums.slice(0, 12) : [];
+        const posted = [];
+        const postMsg = async (fields) => {
+          const m = await store.addMessage(Object.assign({ conv, from_id: 'rakugaki', text: '', ts: Date.now(), deleted: false, img: null, stamp: null }, fields));
+          posted.push(m);
+        };
+        const postImg = async (dataUrl) => {
+          const mt = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
+          if (!mt) return;
+          const data = Buffer.from(mt[2], 'base64');
+          if (data.length > MAX_IMG) return;
+          const imgId = crypto.randomBytes(12).toString('hex');
+          await store.addImage({ id: imgId, conv, mime: mt[1], data });
+          await postMsg({ img: imgId });
+        };
+        await postMsg({ text: '🎨 らくがきリレーが終わったよ！けっかを見てね〜' });
+        for (let ai = 0; ai < albums.length; ai++) {
+          const chain = Array.isArray(albums[ai]) ? albums[ai].slice(0, 30) : [];
+          await postMsg({ text: '―― アルバム ' + (ai + 1) + ' / ' + albums.length + ' ――' });
+          for (const e of chain) {
+            const by = String((e && e.by) || '？').slice(0, 20);
+            if (e && e.type === 'draw') await postImg(e.content);
+            else await postMsg({ text: by + '：' + String((e && e.content) || '').slice(0, 200) });
+          }
+        }
+        for (const m of posted) push(null, 'message', pub(m));
+        return json(res, 200, { ok: true, count: posted.length });
       }
 
       const a = await auth(req, url);
@@ -380,6 +419,15 @@ const server = http.createServer(async (req, res) => {
           push(rest, 'message', pub(m));
         }
         return json(res, 200, { ok: true });
+      }
+
+      if (action === 'set-avatar' && req.method === 'POST') {
+        let a = String(body.avatar || '').trim();
+        // 絵文字など短い文字列のみ（最大8コードポイント）。空なら頭文字に戻す。
+        if ([...a].length > 8) a = [...a].slice(0, 8).join('');
+        await store.setAvatar(me.id, a);
+        push(null, 'users', { users: await store.listUsers() });
+        return json(res, 200, { ok: true, avatar: a });
       }
 
       if (action === 'messages') {
