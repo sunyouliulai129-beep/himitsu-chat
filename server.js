@@ -365,6 +365,23 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true });
       }
 
+      if (action === 'group-remove' && req.method === 'POST') {
+        const g = await store.getGroup(String(body.id || ''));
+        if (!g || !g.members.includes(me.id)) return json(res, 403, { error: 'このグループには入っていません。' });
+        if (g.owner !== me.id) return json(res, 403, { error: 'メンバーを外せるのはグループを作った人だけです。' });
+        const target = String(body.user || '');
+        if (!target || target === me.id || !g.members.includes(target)) return json(res, 400, { error: '外す人を選んでね。' });
+        const tu = await store.getUser(target);
+        await store.removeMember(g.id, target);
+        push(g.members, 'groups', { changed: true });
+        const rest = g.members.filter((u) => u !== target);
+        if (rest.length) {
+          const m = await store.addMessage({ conv: 'g:' + g.id, from_id: 'system', text: me.name + ' さんが ' + (tu ? tu.name : '') + ' さんを外しました。', ts: Date.now(), deleted: false });
+          push(rest, 'message', pub(m));
+        }
+        return json(res, 200, { ok: true });
+      }
+
       if (action === 'messages') {
         const conv = url.searchParams.get('conv') || '';
         if (!(await canSee(conv, me.id))) return json(res, 403, { error: '見られません。' });

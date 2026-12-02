@@ -614,10 +614,24 @@
       box.append(ok, err);
     } else {
       h3.textContent = gr.name + '（' + gr.members.length + '人）'; box.appendChild(h3);
+      const iAmOwner = gr.owner === me.id;
       for (const u of membersOf(gr.conv)) {
         const row = document.createElement('div'); row.className = 'pick';
-        const n = document.createElement('span'); n.textContent = u.name + (u.id === me.id ? '（あなた）' : '');
-        row.append(av(u.id, u.name, online.has(u.id)), n); box.appendChild(row);
+        const n = document.createElement('span'); n.textContent = u.name + (u.id === me.id ? '（あなた）' : '') + (u.id === gr.owner ? ' 👑' : '');
+        row.append(av(u.id, u.name, online.has(u.id)), n);
+        if (iAmOwner && u.id !== me.id) {
+          n.style.flex = '1';
+          const rm = document.createElement('button'); rm.className = 'btn danger'; rm.textContent = '外す';
+          rm.style.cssText = 'width:auto;padding:4px 12px;margin:0;font-size:13px';
+          rm.onclick = async () => {
+            if (!confirm(u.name + ' さんをグループから外しますか？')) return;
+            err.textContent = '';
+            try { await api('group-remove', { body: { id: gr.id, user: u.id } }); closeSheet(); resync(); }
+            catch (e) { err.textContent = e.message; }
+          };
+          row.appendChild(rm);
+        }
+        box.appendChild(row);
       }
       const notIn = users.filter((u) => !gr.members.includes(u.id));
       let picked = new Set();
